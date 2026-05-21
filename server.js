@@ -1,0 +1,229 @@
+require("dotenv").config(); // Ensure .env is loaded first
+const express = require("express");
+const cors = require("cors");
+const mongoose = require("mongoose");
+const helmet = require("helmet");
+const rateLimit = require("express-rate-limit");
+const hpp = require("hpp");
+// const mongoSanitize = require("express-mongo-sanitize"); // Removed due to Express 5 incompatibility
+// const xss = require("xss-clean"); // Removed due to incompatibility
+
+// --- Database Connection ---
+// Assuming db.js is in project-merged/config/db.js and handles the connection
+// If xrp system had a direct mongoose.connect, that logic is now centralized in db.js
+const connectDB = require("./config/db");
+const app = express();
+app.set("trust proxy", true);
+
+// --- Middleware ---
+app.use(
+  cors({
+    // Example origins, adjust as per your frontend setup
+    origin: [
+      "http://localhost:3000",
+      "http://localhost:3001",
+      process.env.FRONTEND_URL,
+      process.env.FRONTEND_URL_PROD
+    ].filter(Boolean),
+    credentials: true,
+  })
+);
+//    process.env.FRONTEND_URL_STAGING || 'https://staging.example.com',
+
+app.use(express.json({ limit: '10kb' })); // Body parser, limit data size
+
+// --- Advanced Security Middleware ---
+// 1. Set Security HTTP headers
+app.use(helmet());
+
+// 2. Custom NoSQL Sanitization (Express 5 Compatible)
+app.use((req, res, next) => {
+  const sanitize = (obj) => {
+    if (obj && typeof obj === "object") {
+      Object.keys(obj).forEach((key) => {
+        if (key.startsWith("$") || key.includes(".")) {
+          delete obj[key];
+        } else if (obj[key] && typeof obj[key] === "object") {
+          sanitize(obj[key]);
+        }
+      });
+    }
+  };
+
+  // We clone to avoid read-only property errors in Express 5
+  if (req.query) {
+    const cleanQuery = { ...req.query };
+    sanitize(cleanQuery);
+    Object.defineProperty(req, 'query', { value: cleanQuery, writable: true });
+  }
+  if (req.params) {
+    const cleanParams = { ...req.params };
+    sanitize(cleanParams);
+    Object.defineProperty(req, 'params', { value: cleanParams, writable: true });
+  }
+  if (req.body) {
+    sanitize(req.body);
+  }
+  next();
+});
+
+// 3. Data Sanitization against XSS (Handled by custom sanitizers and React)
+// app.use(xss()); // Removed
+
+// 4. Prevent Parameter Pollution
+app.use(hpp());
+
+// 5. Rate Limiting
+const globalLimiter = rateLimit({
+  max: 1000,
+  windowMs: 60 * 60 * 1000, // 1 hour
+  message: 'Too many requests from this IP, please try again in an hour!',
+  validate: { trustProxy: false } // Fix for ERR_ERL_PERMISSIVE_TRUST_PROXY
+});
+app.use('/api', globalLimiter);
+
+const authLimiter = rateLimit({
+  max: 20, // Limit to 20 attempts per 10 minutes
+  windowMs: 10 * 60 * 1000,
+  message: 'Too many authentication attempts, please try again in 10 minutes!',
+  validate: { trustProxy: false } // Fix for ERR_ERL_PERMISSIVE_TRUST_PROXY
+});
+app.use('/api/auth', authLimiter);
+
+// --- Import Routes ---
+// Auth System Routes
+const authRoutes = require("./routes/authRoutes");
+const referralRoutes = require("./routes/referralRoutes");
+const ledgerRoutes = require("./routes/ledgerRoutes");
+const onchainRoutes = require("./routes/onchainRoutes");
+const temporaryLedgerRoutes = require("./routes/temporaryLedgerRoutes");
+const swiftTransferRoutes = require("./routes/swiftTransferRoutes");
+// Renamed from auth-system/depositRoutes to distinguish from xrp system's deposit handling
+const hierarchyRoutes = require("./routes/hierarchyRoutes"); // Import hierarchy routes
+const userRoutes = require("./routes/userRoutes"); // <-- Import user routes
+const promotionRoutes = require("./routes/promotionRoutes");
+const supportRoutes = require("./routes/support.js");
+const withdrawalRoutes = require("./routes/withdrawalRoutes");
+const supportHierarchyRoutes = require("./routes/supportHierarchyRoutes");
+const bonusRoutes = require("./routes/bonusRoutes");
+const rewardsRoutes = require("./routes/rewardsRoutes");
+const reportRoutes = require("./routes/report.js");
+
+// XRP System Routes
+// Renamed from xrp/depositRoutes to distinguish
+const depositRoutes = require("./routes/depositRoutes");
+
+const {
+  startAutoPositioningCron,
+} = require("./controllers/ledgerController.js"); // ⬅️ NEW
+
+const depositPoller = require("./jobs/depositPoller"); // Import the new deposit poller
+const bep20Watcher = require("./jobs/bep20Watcher");
+const withdrawalReconciler = require("./jobs/withdrawalReconciler"); // ⬅️ NEW: Import withdrawal reconciler job
+const reconcilePendingWithdrawals = require("./jobs/reconcilePendingWithdrawals"); // Pending-withdrawal reconciler
+
+let outboxProcessor; // Declare outboxProcessor
+let server;
+
+const PORT = process.env.PORT || 5000;
+
+// Function to start the application (server, outbox, cron)
+
+// awaits the singleton
+
+// Mount Routers (can be done before or after listen, but DB should be ready for requests)
+app.get("/", (req, res) => {
+  res.send("Unified API Running...");
+});
+app.use("/api/auth", authRoutes);
+app.use("/api/referrals", referralRoutes);
+app.use("/api/deposits", depositRoutes);
+app.use("/api/withdrawals", withdrawalRoutes);
+app.use("/api/ledger", ledgerRoutes);
+app.use("/api/onchain", onchainRoutes);
+app.use("/api/temp-ledger", temporaryLedgerRoutes);
+app.use("/api/swift-transfers", swiftTransferRoutes);
+app.use("/api/hierarchy", hierarchyRoutes); // Mount hierarchy routes
+app.use("/api/users", userRoutes); // <-- Use user routes
+app.use("/api/promotions", promotionRoutes);
+app.use("/api/support", supportRoutes);
+app.use("/api/support/hierarchy", supportHierarchyRoutes);
+app.use("/api/bonus", bonusRoutes);
+app.use("/api/rewards", rewardsRoutes);
+app.use("/api/report", reportRoutes);
+
+// Global Error Handler (Place after routes)
+app.use((err, req, res, next) => {
+  console.error("Unhandled Error:", err.stack);
+  res.status(500).send("Something broke unexpectedly!");
+});
+
+if (process.env.NODE_ENV !== "test") {
+  mongoose
+    .connect(process.env.MONGODB_URI, {
+      useNewUrlParser: true,
+      useUnifiedTopology: true,
+    })
+    .then(() => {
+      server = app.listen(PORT, () => {
+        console.log(
+          `Unified Server running in ${process.env.NODE_ENV || "development"
+          } mode on port ${PORT}`
+        );
+
+        app.locals.db = mongoose.connection.db;
+
+
+        const bscWatcher = require("./services/BscWatcherService");
+        bscWatcher.start().catch(err => console.error("Failed to start BSC Watcher:", err));
+
+        depositPoller.start();
+      });
+    });
+} else {
+
+}
+
+
+// Graceful Shutdown
+const gracefulShutdown = async (signal) => {
+  console.log(
+    `${signal} signal received: closing HTTP server and Outbox Processor`
+  );
+  if (server) {
+    server.close(async () => {
+
+      await shutdownServices();
+    });
+  } else {
+    await shutdownServices();
+  }
+};
+
+const shutdownServices = async () => {
+  if (outboxProcessor) {
+
+    outboxProcessor.stop();
+
+  }
+  try {
+    await mongoose.disconnect();
+
+  } catch (err) {
+    console.error("Error during MongoDB disconnection:", err);
+  }
+  process.exit(0);
+};
+
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+
+process.on("unhandledRejection", (err, promise) => {
+  console.error(`Unhandled Rejection at:', promise, 'reason:', err.message`);
+  console.error(err.stack);
+  gracefulShutdown("UNHANDLED_REJECTION").then(() => process.exit(1));
+});
+
+// Start the application
+
+module.exports = app; // Export app for testing purposes
